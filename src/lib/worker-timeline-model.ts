@@ -17,7 +17,8 @@ export function applyWorkerTimelinePatch(
 ): WorkerTimelineSnapshot {
   if (snapshot && snapshot.workerHandle !== patch.workerHandle) return snapshot;
   if (snapshot && patch.seq <= snapshot.seq) return snapshot;
-  const turns = snapshot ? [...snapshot.turns] : [];
+  const first = patch.firstGeneration;
+  const turns = snapshot?.turns.filter((turn) => first === undefined || turn.generation >= first) ?? [];
   for (const patchTurn of patch.turns) {
     const index = turns.findIndex((turn) => turn.key === patchTurn.key);
     if (index < 0) {
@@ -25,7 +26,9 @@ export function applyWorkerTimelinePatch(
       continue;
     }
     const current = turns[index]!;
-    const items = [...current.items];
+    const removed = patch.removedItems?.find((entry) => entry.turnKey === current.key);
+    const ids = removed && new Set(removed.ids);
+    const items = ids ? current.items.filter((item) => !ids.has(item.id)) : [...current.items];
     for (const item of patchTurn.items) {
       const at = items.findIndex((entry) => entry.id === item.id);
       if (at < 0) items.push(item);
@@ -35,7 +38,45 @@ export function applyWorkerTimelinePatch(
     turns[index] = { ...current, ...header, items };
   }
   turns.sort((a, b) => a.generation - b.generation || a.startedAt - b.startedAt);
+  if (patch.liveBytes) trimLiveHistory(turns, patch.liveBytes);
   return { ...patch.header, turns };
+}
+
+// Patch objects are immutable. Count only changed payloads, never re-encode the whole history.
+const sizes = new WeakMap<object, number>();
+const encoder = new TextEncoder();
+function bytes(value: object): number {
+  const cached = sizes.get(value);
+  if (cached !== undefined) return cached;
+  const size = encoder.encode(JSON.stringify(value)).length;
+  sizes.set(value, size);
+  return size;
+}
+
+function turnBytes(turn: WorkerTimelineTurn): number {
+  const cached = sizes.get(turn);
+  if (cached !== undefined) return cached;
+  const { items, ...header } = turn;
+  const size = bytes(header) + items.reduce((sum, item) => sum + bytes(item) + 1, 0) + 12;
+  sizes.set(turn, size);
+  return size;
+}
+
+// Soft budget for streamed history. Keep turn boundaries, pending decisions and the latest result.
+// Only mutate the new array, since mounted views may still hold the prior snapshot.
+function trimLiveHistory(turns: WorkerTimelineTurn[], budget: number): void {
+  let excess = turns.reduce((sum, turn) => sum + turnBytes(turn), 0) - budget;
+  for (let i = 0; i < turns.length && excess > 0; i++) {
+    const turn = turns[i]!;
+    const newest = i === turns.length - 1;
+    const items = turn.items.filter((item, index) => {
+      if (excess <= 0 || (item.kind === 'approval' && item.status === 'pending')) return true;
+      if (newest && (index === turn.items.length - 1 || item.kind === 'settlement')) return true;
+      excess -= bytes(item) + 1;
+      return false;
+    });
+    if (items.length !== turn.items.length) turns[i] = { ...turn, items, itemsTrimmed: true };
+  }
 }
 
 export type TimelineBlock =

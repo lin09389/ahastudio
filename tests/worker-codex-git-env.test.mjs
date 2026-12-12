@@ -10,13 +10,15 @@ import { createWorkstreamDriverLauncher } from '../dist-electron/workstream/work
 
 function fakeCodex(t, dir) {
   const bin = join(dir, 'bin');
-  const entry = join(bin, 'node_modules', '@openai', 'codex', 'bin');
-  mkdirSync(bin, { recursive: true });
+  const windows = process.platform === 'win32';
+  const entry = windows ? join(bin, 'node_modules', '@openai', 'codex', 'bin') : bin;
   mkdirSync(entry, { recursive: true });
-  writeFileSync(join(bin, 'codex.cmd'), '@echo off');
+  if (windows) writeFileSync(join(bin, 'codex.cmd'), '@echo off');
   const trace = join(dir, 'trace.json').replaceAll('\\', '/');
-  writeFileSync(join(entry, 'codex.js'),
-    `require('node:fs').writeFileSync(${JSON.stringify(trace)},JSON.stringify({k0:process.env.GIT_CONFIG_KEY_0,k1:process.env.GIT_CONFIG_KEY_1,v1:process.env.GIT_CONFIG_VALUE_1}));`);
+  writeFileSync(join(entry, windows ? 'codex.js' : 'codex'),
+    `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(trace)},JSON.stringify({k0:process.env.GIT_CONFIG_KEY_0,k1:process.env.GIT_CONFIG_KEY_1,v1:process.env.GIT_CONFIG_VALUE_1}));`,
+    { mode: 0o755 });
   const before = process.env.PATH;
   process.env.PATH = bin + delimiter + before;
   t.after(() => { process.env.PATH = before; });

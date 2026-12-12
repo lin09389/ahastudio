@@ -192,6 +192,10 @@ export type WorkerTimelineHeader = Omit<WorkerTimelineSnapshot, 'turns'>;
 export type WorkerTimelineTurnHeader = Omit<WorkerTimelineTurn, 'items'>;
 
 export interface WorkerTimelinePatch {
+  /** Retention applies even when the receiver only has a partial snapshot. */
+  firstGeneration?: number;
+  removedItems?: Array<{ turnKey: string; ids: string[] }>;
+  liveBytes?: number;
   workerHandle: string;
   seq: number;
   header: WorkerTimelineHeader;
@@ -413,6 +417,7 @@ export interface WorkerTimelineOptions {
 /** One mutation's effect; item and turn are live references, cloned when a patch is flushed. */
 export interface WorkerTimelineChange {
   timeline: WorkerTimeline;
+  removedItemId?: string;
   turn: WorkerTimelineTurn | null;
   item: WorkerTimelineItem | null;
 }
@@ -463,6 +468,7 @@ export class WorkerTimeline {
     }
   }
 
+  get firstGeneration(): number | undefined { return this.turns[0]?.generation; }
   get workerHandle(): string { return this.header.workerHandle; }
   get activeTurn(): WorkerTimelineTurn | null {
     const last = this.turns.at(-1);
@@ -653,10 +659,11 @@ export class WorkerTimeline {
 
   // Provider item ids are only trusted to be unique within one turn, so lookups stay turn-scoped.
   private upsertItem(turn: WorkerTimelineTurn, update: WorkerTimelineItemUpdate): void {
+    let removedItemId: string | undefined;
     let found = this.findInTurn(turn, update.id);
     if (!found) {
       if (turn.items.length >= TIMELINE_LIMITS.maxItemsPerTurn) {
-        turn.items.shift();
+        removedItemId = turn.items.shift()?.id;
         turn.itemsTrimmed = true;
       }
       const created = defaultItem(update.id, update.kind, this.now());
@@ -672,7 +679,7 @@ export class WorkerTimeline {
       (item as unknown as Record<string, unknown>)[key] = value;
     }
     this.normalize(item);
-    this.changed(found.turn, item);
+    this.changed(found.turn, item, removedItemId);
   }
 
   private appendDelta(turn: WorkerTimelineTurn, event: Extract<WorkerTimelineEvent, { type: 'delta' }>): void {
@@ -741,9 +748,9 @@ export class WorkerTimeline {
     }
   }
 
-  private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null): void {
+  private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null, removedItemId?: string): void {
     this.header.seq += 1;
-    this.onPatch?.({ timeline: this, turn, item });
+    this.onPatch?.({ timeline: this, turn, item, removedItemId });
   }
 }
 
@@ -754,7 +761,7 @@ export class WorkerTimeline {
 export class WorkerTimelinePatchCoalescer {
   private readonly pending = new Map<string, {
     timeline: WorkerTimeline;
-    turns: Map<string, { turn: WorkerTimelineTurn; items: Map<string, WorkerTimelineItem> }>;
+    turns: Map<string, { turn: WorkerTimelineTurn; items: Map<string, WorkerTimelineItem>; removed?: Set<string> }>;
   }>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -777,6 +784,11 @@ export class WorkerTimelinePatchCoalescer {
         turnEntry = { turn: change.turn, items: new Map() };
         entry.turns.set(change.turn.key, turnEntry);
       }
+      if (change.removedItemId !== undefined) {
+        // A pending update must not resurrect an item evicted before this flush.
+        turnEntry.items.delete(change.removedItemId);
+        (turnEntry.removed ??= new Set()).add(change.removedItemId);
+      }
       if (change.item) turnEntry.items.set(change.item.id, change.item);
     }
     this.timer ??= setTimeout(() => this.flush(), this.intervalMs);
@@ -789,11 +801,19 @@ export class WorkerTimelinePatchCoalescer {
     this.pending.clear();
     for (const { timeline, turns } of batches) {
       const header = timeline.getHeader();
+      const firstGeneration = timeline.firstGeneration;
+      const retained = [...turns.values()].filter(({ turn }) =>
+        firstGeneration === undefined || turn.generation >= firstGeneration);
+      const removedItems = retained.flatMap(({ turn, removed }) =>
+        removed ? [{ turnKey: turn.key, ids: [...removed] }] : []);
       const patch: WorkerTimelinePatch = {
+        firstGeneration,
+        liveBytes: TIMELINE_LIMITS.liveBytes,
+        ...(removedItems.length ? { removedItems } : {}),
         workerHandle: header.workerHandle,
         seq: header.seq,
         header,
-        turns: [...turns.values()].map(({ turn, items }) => {
+        turns: retained.map(({ turn, items }) => {
           const { items: _all, ...turnHeader } = turn;
           return { ...structuredClone(turnHeader), items: [...items.values()].map((item) => structuredClone(item)) };
         }),

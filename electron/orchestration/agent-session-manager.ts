@@ -249,6 +249,8 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
  */
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
+  // Only the latest saved set retains detached archives. Session metadata is always read live.
+  private archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
   private readonly timelineListeners = new Set<(change: WorkerTimelineChange) => void>();
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
@@ -1374,19 +1376,19 @@ export class AgentSessionManager {
       onGoalChanged: (goal) => {
         if (!current()) return;
         info.goal = goal;
-        this.sessionsChanged();
+        this.notifySessions();
       },
       onPermissionStateChanged: (state) => {
         if (!current()) return;
         info.effectivePermission = structuredClone(state);
-        this.sessionsChanged();
+        this.notifySessions();
       },
       onAutoReviewDenied: (_turnKey, denial) => {
         if (!current()) return;
         const { event, ...shown } = denial;
         info.autoReviewDenial = { ...shown, id: `ard_${randomUUID().replace(/-/g, '').slice(0, 12)}`, approvable: Boolean(event) };
         session.autoReviewEvent = event;
-        this.sessionsChanged();
+        this.notifySessions();
       },
       onTurnCompleted: (_turnKey, result) => {
         if (!current()) return;
@@ -1550,6 +1552,7 @@ export class AgentSessionManager {
       .filter((session) => session.info.providerSessionId)
       .sort((a, b) => b.info.createdAt - a.info.createdAt);
     const plain = saved.filter((session) => session.info.sessionRole !== 'orchestrator').slice(0, MAX_SAVED_SESSIONS);
+    const archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
     const sessions: SavedSession[] = saved
       .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
       .map(({ info, timeline }) => {
@@ -1557,8 +1560,12 @@ export class AgentSessionManager {
           status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
           capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, ...rest
         } = info;
-        return { ...rest, timeline: timeline.archive() };
+        const cached = this.archives.get(timeline);
+        const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();
+        archives.set(timeline, archive);
+        return { ...rest, timeline: archive };
       });
+    this.archives = archives;
     return JSON.stringify({
       version: 1,
       sessions,
@@ -1572,6 +1579,10 @@ export class AgentSessionManager {
         console.warn('[agent-sessions] failed to save sessions:', error);
       });
     }
+    this.notifySessions();
+  }
+
+  private notifySessions(): void {
     const sessions = this.list();
     for (const listener of this.sessionListeners) listener(sessions);
   }
